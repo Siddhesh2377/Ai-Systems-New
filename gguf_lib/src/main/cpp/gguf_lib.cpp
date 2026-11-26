@@ -29,6 +29,7 @@
 #include "ggml-vulkan.h"
 #endif
 
+#include "engine-utils.h"
 #include "thread-engine.h"
 #include "power-engine.h"
 #include "rag-engine.h"
@@ -406,6 +407,9 @@ static struct {
     bool use_mmap  = true;
     bool use_mlock = false;
 
+    // Set when the model came from a file descriptor; must outlive the model.
+    FILE * model_file = nullptr;
+
     // Per-stage decode timings (microseconds) from the LAST completed generate.
     // Surfaced via nativeGetLastDecodeBreakdown(). Reset at the top of each
     // streaming generate function so the breakdown is per-call, not cumulative.
@@ -768,7 +772,7 @@ static chat_template_result apply_chat_template(const std::vector<common_chat_ms
     inputs.enable_thinking       = g_state.thinking_enabled;
 
     auto result = common_chat_templates_apply(g_state.chat_templates.get(), inputs);
-    out.prompt = result.prompt;
+    out.prompt = result.prompt.str();
     out.stops  = result.additional_stops;
     out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
     return out;
@@ -1050,9 +1054,9 @@ static bool eval_tokens(const std::vector<llama_token> & tokens, int & n_past,
     for (size_t i = 0; i < tokens.size(); i += n_batch) {
         int n_eval = std::min((int)(tokens.size() - i), n_batch);
 
-        common_batch_clear(g_prompt_batch);
+        tn_batch_clear(g_prompt_batch);
         for (int j = 0; j < n_eval; j++) {
-            common_batch_add(g_prompt_batch, tokens[i + j], n_past + j, {0}, false);
+            tn_batch_add(g_prompt_batch, tokens[i + j], n_past + j, {0}, false);
         }
         g_prompt_batch.logits[g_prompt_batch.n_tokens - 1] = true;
 
@@ -1244,6 +1248,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
     if (g_state.threadpool)       { ggml_threadpool_free(g_state.threadpool);       g_state.threadpool = nullptr; }
     if (g_state.threadpool_batch) { ggml_threadpool_free(g_state.threadpool_batch); g_state.threadpool_batch = nullptr; }
     if (g_state.model)   { llama_model_free(g_state.model); g_state.model = nullptr; }
+    if (g_state.model_file) { fclose(g_state.model_file); g_state.model_file = nullptr; }
     g_state.chat_templates.reset();
     g_chat_templates_tried = false;
     set_n_past(0);
@@ -1270,10 +1275,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
          path_s.c_str(), nCtx, nThreads, nBatch, flashAttn, useMmap, useMlock);
 
     auto mparams = llama_model_default_params();
-    mparams.use_mmap  = (bool)useMmap;
-    mparams.use_mlock = (bool)useMlock;
-    g_state.use_mmap  = mparams.use_mmap;
-    g_state.use_mlock = mparams.use_mlock;
+    mparams.load_mode = tn_load_mode((bool)useMmap, (bool)useMlock);
+    g_state.use_mmap  = (bool)useMmap;
+    g_state.use_mlock = (bool)useMlock;
 
     // Default n_gpu_layers is -1 (= all layers offloaded). On a UMA SoC like
     // Adreno 810 that's the wrong trade-off: weight-on-GPU forces every op
@@ -1282,7 +1286,21 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
     // route only the *large* ops to GPU per-tensor.
     mparams.n_gpu_layers = 0;
 
-    g_state.model = llama_model_load_from_file(path_s.c_str(), mparams);
+    // "/proc/self/fd/N" means the caller handed us a descriptor (Android SAF).
+    // That path cannot be re-opened, so load through the descriptor itself.
+    int model_fd = -1;
+    if (sscanf(path_s.c_str(), "/proc/self/fd/%d", &model_fd) == 1 && model_fd >= 0) {
+        g_state.model_file = tn_fdopen_dup(model_fd);
+        g_state.model = g_state.model_file
+            ? llama_model_load_from_file_ptr(g_state.model_file, mparams)
+            : nullptr;
+        if (!g_state.model && g_state.model_file) {
+            fclose(g_state.model_file);
+            g_state.model_file = nullptr;
+        }
+    } else {
+        g_state.model = llama_model_load_from_file(path_s.c_str(), mparams);
+    }
     if (!g_state.model) {
         TN_ERR_FIX(TN_CODE_MODEL_LOAD_FAIL, TN_STAGE_LOAD,
             "Check that the file is a valid GGUF, the architecture is supported, and there's enough free RAM.",
@@ -1364,6 +1382,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
             "%s", msg);
         llama_model_free(g_state.model);
         g_state.model = nullptr;
+        if (g_state.model_file) { fclose(g_state.model_file); g_state.model_file = nullptr; }
         return JNI_FALSE;
     }
 
@@ -1419,8 +1438,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
         llama_token bos = llama_vocab_bos(vocab);
         if (bos != LLAMA_TOKEN_NULL) {
             llama_batch & sb = get_single_batch();
-            common_batch_clear(sb);
-            common_batch_add(sb, bos, 0, {0}, true);
+            tn_batch_clear(sb);
+            tn_batch_add(sb, bos, 0, {0}, true);
             if (llama_decode(g_state.ctx, sb) != 0) {
                 LOGW("Warm-up llama_decode returned non-zero — skipping page fault-in");
             }
@@ -1739,8 +1758,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStream(
 
         // evaluate single token using reusable batch
         llama_batch & sb = get_single_batch();
-        common_batch_clear(sb);
-        common_batch_add(sb, id, g_state.n_past, {0}, true);
+        tn_batch_clear(sb);
+        tn_batch_add(sb, id, g_state.n_past, {0}, true);
         if (llama_decode(g_state.ctx, sb) != 0) break;
         inc_n_past();
         n_generated++;
@@ -2022,8 +2041,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
         }
 
         llama_batch & sb = get_single_batch();
-        common_batch_clear(sb);
-        common_batch_add(sb, id, g_state.n_past, {0}, true);
+        tn_batch_clear(sb);
+        tn_batch_add(sb, id, g_state.n_past, {0}, true);
         if (llama_decode(g_state.ctx, sb) != 0) break;
         inc_n_past();
         n_generated++;
@@ -2121,6 +2140,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeRelease(JNIEnv *, jobject) {
     if (g_state.model) {
         llama_model_free(g_state.model);
         g_state.model = nullptr;
+        if (g_state.model_file) { fclose(g_state.model_file); g_state.model_file = nullptr; }
     }
     g_state.chat_templates.reset();
     g_chat_templates_tried = false;
@@ -2388,7 +2408,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadEmbeddingModel(
     const char * path = env->GetStringUTFChars(jpath, nullptr);
 
     auto mparams = llama_model_default_params();
-    mparams.use_mmap = true;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
     g_embed.model = llama_model_load_from_file(path, mparams);
     env->ReleaseStringUTFChars(jpath, path);
@@ -2462,9 +2482,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeEncodeText(
         g_embed.batch     = llama_batch_init((int)tokens.size(), 0, 1);
         g_embed.batch_cap = (int)tokens.size();
     }
-    common_batch_clear(g_embed.batch);
+    tn_batch_clear(g_embed.batch);
     for (size_t i = 0; i < tokens.size(); i++) {
-        common_batch_add(g_embed.batch, tokens[i], i, {0}, i == tokens.size() - 1);
+        tn_batch_add(g_embed.batch, tokens[i], i, {0}, i == tokens.size() - 1);
     }
 
     if (llama_decode(g_embed.ctx, g_embed.batch) != 0) {
@@ -2691,8 +2711,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeWarmUp(JNIEnv *, jobject) {
     if (bos == LLAMA_TOKEN_NULL) return JNI_FALSE;
 
     llama_batch & sb = get_single_batch();
-    common_batch_clear(sb);
-    common_batch_add(sb, bos, 0, {0}, true);
+    tn_batch_clear(sb);
+    tn_batch_add(sb, bos, 0, {0}, true);
     int rc = llama_decode(g_state.ctx, sb);
     llama_memory_clear(llama_get_memory(g_state.ctx), true);
     set_n_past(0);
@@ -3634,7 +3654,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmPrecomputeVisionEmbeddings(
     env->GetByteArrayRegion(jImageData, 0, img_len, (jbyte *)img_buf.data());
 
     mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_buf(
-        g_vlm.ctx, img_buf.data(), img_buf.size());
+            g_vlm.ctx, img_buf.data(), img_buf.size(), false, mtmd_helper_init_opt_default()).bitmap;
     if (!bmp) {
         LOGE("VlmPrecompute: failed to decode image");
         return JNI_FALSE;
@@ -3646,8 +3666,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmPrecomputeVisionEmbeddings(
     // prompt — this is purely a vision-encoder warm-up and the cache key is
     // the host's responsibility to keep consistent with later generation.
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-    mtmd_input_text input_text;
+    mtmd_input_text input_text{};
     input_text.text          = mtmd_default_marker();
+    input_text.text_len = strlen(input_text.text);
     input_text.add_special   = false;
     input_text.parse_special = true;
 
@@ -3803,7 +3824,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmPrecomputeKvState(
     env->GetByteArrayRegion(jImageData, 0, img_len, (jbyte *)img_buf.data());
 
     mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_buf(
-        g_vlm.ctx, img_buf.data(), img_buf.size());
+            g_vlm.ctx, img_buf.data(), img_buf.size(), false, mtmd_helper_init_opt_default()).bitmap;
     if (!bmp) {
         LOGE("VlmPrecomputeKv: failed to decode image");
         fire_error("failed to decode image");
@@ -3812,8 +3833,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmPrecomputeKvState(
     bmp = apply_image_quality(bmp, (int)imageQuality);
 
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-    mtmd_input_text input_text;
+    mtmd_input_text input_text{};
     input_text.text          = tmpl_result.prompt.c_str();
+    input_text.text_len = strlen(input_text.text);
     input_text.add_special   = true;
     input_text.parse_special = true;
 
@@ -3904,7 +3926,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmPrecomputeKvState(
             const int64_t t_dec0 = llama_time_us();
             eval_result = mtmd_helper_decode_image_chunk(
                 g_vlm.ctx, g_state.ctx, chunk, embd,
-                new_n_past, 0, vlm_n_batch, &new_n_past);
+                new_n_past, 0, vlm_n_batch, &new_n_past, nullptr, nullptr);
             this_dec_us = llama_time_us() - t_dec0;
             t_decode_us += this_dec_us;
         }
@@ -4043,7 +4065,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
     std::vector<mtmd_bitmap *> bitmaps;
     for (int i = 0; i < n_images; i++) {
         mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_buf(
-            g_vlm.ctx, image_bufs[i].data.data(), image_bufs[i].data.size());
+            g_vlm.ctx, image_bufs[i].data.data(), image_bufs[i].data.size(), false, mtmd_helper_init_opt_default()).bitmap;
         if (!bmp) {
             LOGE("VLM: failed to decode image %d", i);
             for (auto * b : bitmaps) mtmd_bitmap_free(b);
@@ -4064,8 +4086,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
 
     // Tokenize prompt + images into chunks
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-    mtmd_input_text input_text;
+    mtmd_input_text input_text{};
     input_text.text         = tmpl_result.prompt.c_str();
+    input_text.text_len = strlen(input_text.text);
     input_text.add_special  = true;
     input_text.parse_special = true;
 
@@ -4277,7 +4300,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
             const int64_t t_dec0 = llama_time_us();
             eval_result = mtmd_helper_decode_image_chunk(
                 g_vlm.ctx, g_state.ctx, chunk, embd,
-                new_n_past, 0, vlm_n_batch, &new_n_past);
+                new_n_past, 0, vlm_n_batch, &new_n_past, nullptr, nullptr);
             t_decode_us += llama_time_us() - t_dec0;
 
             img_idx++;
@@ -4396,8 +4419,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
         }
 
         llama_batch & sb = get_single_batch();
-        common_batch_clear(sb);
-        common_batch_add(sb, id, g_state.n_past, {0}, true);
+        tn_batch_clear(sb);
+        tn_batch_add(sb, id, g_state.n_past, {0}, true);
         if (llama_decode(g_state.ctx, sb) != 0) break;
         inc_n_past();
         n_generated++;

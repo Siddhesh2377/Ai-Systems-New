@@ -32,8 +32,18 @@ add_compile_options(
     -fdata-sections
 )
 
-# Path to the upstream llama.cpp checkout. Update this if you relocate llama.cpp.
-set(LLAMA_DIR "/home/home/dev/include/llama.cpp")
+# Path to the llama.cpp-android checkout (upstream llama.cpp + engine/).
+# Override with -DLLAMA_DIR=... or the LLAMA_DIR environment variable.
+if(NOT DEFINED LLAMA_DIR)
+    if(DEFINED ENV{LLAMA_DIR})
+        set(LLAMA_DIR "$ENV{LLAMA_DIR}")
+    else()
+        get_filename_component(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../llama.cpp-android" ABSOLUTE)
+    endif()
+endif()
+if(NOT EXISTS "${LLAMA_DIR}/engine/CMakeLists.txt")
+    message(FATAL_ERROR "LLAMA_DIR does not point at llama.cpp-android: ${LLAMA_DIR}")
+endif()
 
 set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -43,7 +53,7 @@ set(LLAMA_BUILD_COMMON   ON  CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL        OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP          OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS    OFF CACHE BOOL "" FORCE)
-set(LLAMA_MULTIMODAL     ON  CACHE BOOL "" FORCE)
+set(TN_BUILD_ENGINE      ON  CACHE BOOL "" FORCE)
 set(GGML_CPU             ON  CACHE BOOL "" FORCE)
 set(GGML_LTO             ON  CACHE BOOL "" FORCE)
 
@@ -104,51 +114,12 @@ set(RAG_INGEST_SOURCES
 set(TEXT_DIGEST_DIR     ${CMAKE_CURRENT_SOURCE_DIR}/text_digest)
 set(TEXT_DIGEST_SOURCES ${TEXT_DIGEST_DIR}/text_digest.cpp)
 
-set(VLM_DIR ${LLAMA_DIR}/engine/vlm)
-set(VLM_SOURCES
-    ${VLM_DIR}/clip.cpp
-    ${VLM_DIR}/mtmd.cpp
-    ${VLM_DIR}/mtmd-helper.cpp
-    ${VLM_DIR}/mtmd-audio.cpp
-    ${VLM_DIR}/models/cogvlm.cpp
-    ${VLM_DIR}/models/conformer.cpp
-    ${VLM_DIR}/models/glm4v.cpp
-    ${VLM_DIR}/models/internvl.cpp
-    ${VLM_DIR}/models/kimik25.cpp
-    ${VLM_DIR}/models/kimivl.cpp
-    ${VLM_DIR}/models/llama4.cpp
-    ${VLM_DIR}/models/llava.cpp
-    ${VLM_DIR}/models/minicpmv.cpp
-    ${VLM_DIR}/models/mobilenetv5.cpp
-    ${VLM_DIR}/models/nemotron-v2-vl.cpp
-    ${VLM_DIR}/models/paddleocr.cpp
-    ${VLM_DIR}/models/pixtral.cpp
-    ${VLM_DIR}/models/qwen2vl.cpp
-    ${VLM_DIR}/models/qwen3vl.cpp
-    ${VLM_DIR}/models/siglip.cpp
-    ${VLM_DIR}/models/whisper-enc.cpp
-    ${VLM_DIR}/models/youtuvl.cpp
-)
-
 add_library(${CMAKE_PROJECT_NAME} SHARED
     gguf_lib.cpp
-    ${LLAMA_DIR}/engine/tn-log.cpp
-    ${LLAMA_DIR}/engine/thread-engine.cpp
-    ${LLAMA_DIR}/engine/power-engine.cpp
-    ${LLAMA_DIR}/engine/rag-engine.cpp
-    ${LLAMA_DIR}/engine/vt_cache.cpp
-    ${LLAMA_DIR}/engine/vlm_kv_cache.cpp
     ${RAG_INGEST_SOURCES}
-    ${TEXT_DIGEST_SOURCES}
-    ${VLM_SOURCES})
+    ${TEXT_DIGEST_SOURCES})
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    ${LLAMA_DIR}/include
-    ${LLAMA_DIR}/common
-    ${LLAMA_DIR}/ggml/include
-    ${LLAMA_DIR}/vendor
-    ${LLAMA_DIR}/engine
-    ${LLAMA_DIR}/engine/vlm
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${RAG_INGEST_DIR}
     ${TEXT_DIGEST_DIR}
@@ -157,9 +128,14 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # -Wno-cast-qual silences vendored stb_image / miniaudio warnings used by VLM.
 target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -O3 -DNDEBUG -Wno-cast-qual)
 
+# libunwind.a must come before pdfium. libpdfium.so exports its own
+# _Unwind_Resume; if the linker binds ours to that copy, an exception raised
+# through libc++_shared's unwinder is resumed by pdfium's and the process dies
+# (every llama.cpp load failure throws internally).
 target_link_libraries(${CMAKE_PROJECT_NAME}
-    llama
-    common
+    -l:libunwind.a
+    -Wl,--exclude-libs,libunwind.a
+    tn-engine
     pdfium
     tn_security::tn_security
     android
